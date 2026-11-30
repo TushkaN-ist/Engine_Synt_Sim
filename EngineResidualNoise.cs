@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace RpmSynth
 {
@@ -10,7 +11,11 @@ namespace RpmSynth
         public const int HighModulationStartHz = 2400;
         public const float MaximumBackgroundTrimDb = 18f;
         private static readonly float[] FocusWeights = BuildFocusWeights();
+        private static readonly object CalibrationLock = new object();
+        private static Band[] calibration;
+        private static int calibrationRate;
         private readonly Band[] bands;
+        private readonly int activeBands;
         private readonly int sampleRate;
         private readonly float trimSmoothing;
         private Shelf lowerShelf, upperShelf;
@@ -34,6 +39,7 @@ namespace RpmSynth
         {
             private float b0, b1, b2, a1, a2, z1, z2;
             private float targetB0, targetB1, targetB2, targetA1, targetA2;
+            private bool smoothing;
 
             public void Set(double hz, int rate, float gainDb, bool immediate)
             {
@@ -47,6 +53,7 @@ namespace RpmSynth
                 targetB2 = (float)(a * ((a + 1) + (a - 1) * cos - alpha) / a0);
                 targetA1 = (float)(2 * ((a - 1) - (a + 1) * cos) / a0);
                 targetA2 = (float)(((a + 1) - (a - 1) * cos - alpha) / a0);
+                smoothing = !immediate;
                 if (immediate)
                 {
                     b0 = targetB0;
@@ -59,11 +66,14 @@ namespace RpmSynth
 
             public float Process(float input, float smooth)
             {
-                b0 += (targetB0 - b0) * smooth;
-                b1 += (targetB1 - b1) * smooth;
-                b2 += (targetB2 - b2) * smooth;
-                a1 += (targetA1 - a1) * smooth;
-                a2 += (targetA2 - a2) * smooth;
+                if (smoothing)
+                {
+                    b0 += (targetB0 - b0) * smooth;
+                    b1 += (targetB1 - b1) * smooth;
+                    b2 += (targetB2 - b2) * smooth;
+                    a1 += (targetA1 - a1) * smooth;
+                    a2 += (targetA2 - a2) * smooth;
+                }
                 float result = b0 * input + z1;
                 z1 = b1 * input - a1 * result + z2;
                 z2 = b2 * input - a2 * result;
@@ -84,29 +94,24 @@ namespace RpmSynth
         internal static float ClampBackgroundTrim(float db) =>
             float.IsNaN(db) ? 0 : Math.Max(0, Math.Min(MaximumBackgroundTrimDb, db));
 
-        private struct Section
-        {
-            private float z1, z2;
-
-            public float Process(float input, float b, float a1, float a2)
-            {
-                float output = b * input + z1;
-                z1 = z2 - a1 * output;
-                z2 = -b * input - a2 * output;
-                return output;
-            }
-        }
-
         private struct Band
         {
             public float B, A1, A2, Gain;
-            private Section first, second, third;
+            private float firstZ1, firstZ2, secondZ1, secondZ2, thirdZ1, thirdZ2;
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public float Process(float input)
             {
-                float value = first.Process(input, B, A1, A2);
-                value = second.Process(value, B, A1, A2);
-                return third.Process(value, B, A1, A2);
+                float first = B * input + firstZ1;
+                firstZ1 = firstZ2 - A1 * first;
+                firstZ2 = -B * input - A2 * first;
+                float second = B * first + secondZ1;
+                secondZ1 = secondZ2 - A1 * second;
+                secondZ2 = -B * first - A2 * second;
+                float third = B * second + thirdZ1;
+                thirdZ1 = thirdZ2 - A1 * third;
+                thirdZ2 = -B * second - A2 * third;
+                return third;
             }
         }
 
@@ -116,8 +121,23 @@ namespace RpmSynth
             trimSmoothing = (float)(1 - Math.Exp(-1.0 / (0.035 * sampleRate)));
             lowerShelf.Set(1900, sampleRate, 0, true);
             if (sampleRate > 19000) upperShelf.Set(8400, sampleRate, 0, true);
-            bands = new Band[BandCount];
-            for (int i = 0; i < bands.Length && Edges[i] < sampleRate * 0.47; i++)
+            // Copy the calibrated zero-state filters. Live voices never share filter history.
+            lock (CalibrationLock)
+            {
+                if (calibration == null || calibrationRate != sampleRate)
+                {
+                    calibration = Calibrate(sampleRate);
+                    calibrationRate = sampleRate;
+                }
+                bands = (Band[])calibration.Clone();
+            }
+            while (activeBands < bands.Length && bands[activeBands].Gain != 0) activeBands++;
+        }
+
+        private static Band[] Calibrate(int sampleRate)
+        {
+            var calibrated = new Band[BandCount];
+            for (int i = 0; i < calibrated.Length && Edges[i] < sampleRate * 0.47; i++)
             {
                 double lo = Math.Tan(Math.PI * Edges[i] / sampleRate);
                 double hi = Math.Tan(Math.PI * Math.Min(Edges[i + 1], sampleRate * 0.48) / sampleRate);
@@ -140,8 +160,9 @@ namespace RpmSynth
                 }
                 // Convert a unit RMS target into gain for a uniform [-1, 1] excitation.
                 filter.Gain = (float)Math.Sqrt(3 / sum);
-                bands[i] = filter;
+                calibrated[i] = filter;
             }
+            return calibrated;
         }
 
         public static int GetBand(double hz)
@@ -171,7 +192,7 @@ namespace RpmSynth
                 seed = (seed ^ (seed >> 16)) * 0x21F0AAADu;
                 seed = (seed ^ (seed >> 15)) * 0x735A2D97u;
             }
-            for (int i = 0; i < bands.Length && bands[i].Gain != 0; i++)
+            for (int i = 0; i < activeBands; i++)
             {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;

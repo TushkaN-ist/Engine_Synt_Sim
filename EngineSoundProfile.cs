@@ -21,6 +21,7 @@ namespace RpmSynth
         [SerializeField, HideInInspector] private bool hasSavedBackgroundTrim;
         [SerializeField, HideInInspector] private float noiseAndVariation;
         [SerializeField, HideInInspector] private bool hasSavedNoiseAndVariation;
+        [NonSerialized] private EngineSoundSynth.PreparedProfile prepared;
 
         public float MinimumRpm => rpm == null || rpm.Length == 0 ? 0 : rpm[0];
         public float MaximumRpm => rpm == null || rpm.Length == 0 ? 0 : rpm[rpm.Length - 1];
@@ -47,7 +48,10 @@ namespace RpmSynth
 
         public EngineSoundSynth CreateSynth(int sampleRate, float initialRpm, bool interactive = false)
         {
-            return new EngineSoundSynth(GetData(), sampleRate, initialRpm, interactive, BackgroundTrimDb);
+            var cached = prepared;
+            if (cached == null || cached.SampleRate != sampleRate)
+                prepared = cached = new EngineSoundSynth.PreparedProfile(GetData(), sampleRate);
+            return new EngineSoundSynth(cached, initialRpm, interactive, BackgroundTrimDb);
         }
 
         public float[] RenderLoop(float speed, float seconds, int sampleRate, float mechanicalDetail = 1f,
@@ -59,6 +63,7 @@ namespace RpmSynth
 
         public void SetData(EngineSoundData data)
         {
+            prepared = null;
             revolutionsPerCycle = data.RevolutionsPerCycle;
             harmonicCount = data.Harmonics;
             rpm = data.Rpm;
@@ -72,6 +77,8 @@ namespace RpmSynth
             mechanicalEnvelope = data.MechanicalEnvelope;
             resonantAttacks = data.ResonantAttacks;
         }
+
+        private void OnValidate() => prepared = null;
 
         private EngineSoundData GetData()
         {

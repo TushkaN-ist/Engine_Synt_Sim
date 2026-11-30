@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace RpmSynth
 {
@@ -82,6 +83,7 @@ namespace RpmSynth
         private readonly double cyclesPerRpmSample, smoothing, rpmSmoothing;
         private readonly double cyclesPerRpm;
         private readonly float lowFilter, midFilter;
+        private readonly int tableSize;
         private int key;
         private double phase, currentRpm;
         private float currentLoad = 1f, currentGain, currentTexture, lowNoise, midNoise, variation;
@@ -92,14 +94,39 @@ namespace RpmSynth
 
         public EngineSoundSynth(EngineSoundData profile, int sampleRate, float initialRpm, bool interactive = false,
             float defaultBackgroundTrimDb = 0f)
+            : this(new PreparedProfile(profile, sampleRate), initialRpm, interactive, defaultBackgroundTrimDb)
         {
-            rpmKeys = ExtendKeys(profile.Rpm);
+        }
+
+        // Players using the same profile can share tables while keeping independent DSP state.
+        internal sealed class PreparedProfile
+        {
+            internal readonly EngineSoundData Data;
+            internal readonly int SampleRate;
+            internal readonly float[] Keys, Residual, Attacks;
+            internal readonly float[][] Tables;
+
+            internal PreparedProfile(EngineSoundData data, int sampleRate)
+            {
+                Data = data;
+                SampleRate = sampleRate;
+                Keys = ExtendKeys(data.Rpm);
+                Tables = BuildTables(data, Keys, sampleRate, out Residual);
+                Attacks = EngineAttackData.ForSampleRate(GetResonantAttacks(data), sampleRate);
+            }
+        }
+
+        internal EngineSoundSynth(PreparedProfile prepared, float initialRpm, bool interactive, float defaultBackgroundTrimDb)
+        {
+            var profile = prepared.Data;
+            int sampleRate = prepared.SampleRate;
+            rpmKeys = prepared.Keys;
             mechanicalEnvelope = GetMechanicalEnvelope(profile);
             residualSpectrum = GetResidualSpectrum(profile);
             residualModulation = GetResidualModulation(profile);
             focusedResidualModulation = GetFocusedModulation(profile);
             bandResidualModulation = GetBandModulation(profile);
-            resonantAttacks = EngineAttackData.ForSampleRate(GetResonantAttacks(profile), sampleRate);
+            resonantAttacks = prepared.Attacks;
             this.defaultBackgroundTrimDb = defaultBackgroundTrimDb;
             if (residualSpectrum != null)
             {
@@ -107,7 +134,9 @@ namespace RpmSynth
                 coloredNoise.SetBackgroundTrim(defaultBackgroundTrimDb, immediate: true);
             }
             lastRecordedKey = profile.Rpm.Length - 1;
-            tables = BuildTables(profile, rpmKeys, sampleRate, out residual);
+            tables = prepared.Tables;
+            residual = prepared.Residual;
+            tableSize = tables[0].Length - 1;
             fallbackRpm = profile.Rpm[0];
             currentRpm = PlaybackRpm(fallbackRpm, initialRpm);
             cyclesPerRpm = 1.0 / (60.0 * profile.RevolutionsPerCycle);
@@ -134,6 +163,7 @@ namespace RpmSynth
                 trimInitialized = true;
             }
 
+            bool hasColoredNoise = coloredNoise != null;
             for (int i = 0; i < mono.Length; i++)
             {
                 currentRpm += (targetRpm - currentRpm) * rpmSmoothing;
@@ -143,21 +173,25 @@ namespace RpmSynth
                 while (key < rpmKeys.Length - 2 && currentRpm > rpmKeys[key + 1]) key++;
                 while (key > 0 && currentRpm < rpmKeys[key]) key--;
                 float mix = (float)((currentRpm - rpmKeys[key]) / (rpmKeys[key + 1] - rpmKeys[key]));
-                float tone = Lerp(Read(tables[key], phase), Read(tables[key + 1], phase), mix);
+                double position = phase * tableSize;
+                int index = (int)position;
+                float fraction = (float)(position - index);
+                var left = tables[key];
+                var right = tables[key + 1];
+                float tone = Lerp(Lerp(left[index], left[index + 1], fraction),
+                    Lerp(right[index], right[index + 1], fraction), mix);
 
                 // Filter one white-noise source into the same bands the analyzer measures.
                 random ^= random << 13;
                 random ^= random >> 17;
                 random ^= random << 5;
                 float white = (random >> 8) * (2f / 16777216f) - 1f;
-                lowNoise += lowFilter * (white - lowNoise);
-                midNoise += midFilter * (white - midNoise);
                 variation += 0.001f * (white - variation);
                 int a = Math.Max(0, Math.Min(lastRecordedKey, key - 4));
                 int b = Math.Min(lastRecordedKey, Math.Max(0, key - 3));
                 float noise;
                 float shapedAttack = 0;
-                if (coloredNoise != null)
+                if (hasColoredNoise)
                 {
                     // Texture 0.5 reproduces the measured residual level.
                     noise = 2 * RenderResidual(coloredNoise, residualSpectrum, residualModulation, focusedResidualModulation,
@@ -165,6 +199,8 @@ namespace RpmSynth
                 }
                 else
                 {
+                    lowNoise += lowFilter * (white - lowNoise);
+                    midNoise += midFilter * (white - midNoise);
                     int band = key * 3;
                     float low = Lerp(residual[band], residual[band + 3], mix);
                     float mid = Lerp(residual[band + 1], residual[band + 4], mix);
@@ -176,9 +212,9 @@ namespace RpmSynth
                 if (mechanicalEnvelope != null)
                 {
                     currentMechanical += (mechanicalDetail - currentMechanical) * (float)smoothing;
-                    mechanicalNoise += mechanicalFilter * (white - mechanicalNoise);
+                    if (!hasColoredNoise) mechanicalNoise += mechanicalFilter * (white - mechanicalNoise);
                     float envelope = ReadEnvelope(mechanicalEnvelope, a, b, mix, phase);
-                    float excitation = coloredNoise != null ? shapedAttack : (white - mechanicalNoise) * 2f;
+                    float excitation = hasColoredNoise ? shapedAttack : (white - mechanicalNoise) * 2f;
                     detail = envelope * excitation * currentMechanical;
                 }
                 if (resonantAttacks != null)
@@ -193,7 +229,8 @@ namespace RpmSynth
                     * currentGain * (0.45f + 0.55f * currentLoad) * Unit((float)currentRpm / 100f);
                 mono[i] = Math.Max(-1f, Math.Min(1f, sample));
                 phase += currentRpm * cyclesPerRpmSample * (1.0 + currentTexture * 0.035 * variation);
-                phase -= Math.Floor(phase);
+                // The maximum playback RPM advances by less than one cycle at audio sample rates.
+                if (phase >= 1) phase -= Math.Floor(phase);
             }
         }
 
@@ -354,13 +391,18 @@ namespace RpmSynth
         {
             var result = new float[keys.Length][];
             noise = new float[keys.Length * 3];
+            int size = GetTableSize(data.Harmonics);
+            var real = new double[size];
+            var imag = new double[size];
             for (int i = 0; i < result.Length; i++)
             {
                 int recorded = Math.Max(0, Math.Min(data.Rpm.Length - 1, i - 4));
                 double highestFrequency = keys[Math.Min(i + 1, result.Length - 1)]
                     / (60.0 * data.RevolutionsPerCycle);
                 GetExtension(data.Rpm, keys[i], out float below, out float above);
-                result[i] = BuildTable(data, recorded, 0, highestFrequency * 1.002, sampleRate, below, above);
+                Array.Clear(real, 0, size);
+                Array.Clear(imag, 0, size);
+                result[i] = BuildTable(data, recorded, 0, highestFrequency * 1.002, sampleRate, below, above, real, imag);
                 noise[i * 3] = data.Residual[recorded * 3] * (1f + 0.10f * below);
                 noise[i * 3 + 1] = data.Residual[recorded * 3 + 1] * (1f - 0.15f * below + 0.10f * above);
                 noise[i * 3 + 2] = data.Residual[recorded * 3 + 2] * (1f - 0.35f * below + 0.20f * above);
@@ -381,14 +423,25 @@ namespace RpmSynth
             return x * x * (3 - 2 * x);
         }
 
+        private static int GetTableSize(int harmonics)
+        {
+            int size = TableLength;
+            while (size < harmonics * 4) size <<= 1;
+            return size;
+        }
+
         private static float[] BuildTable(EngineSoundData data, int key, float mix, double frequency, int rate,
             float below, float above)
         {
-            int size = TableLength;
-            while (size < data.Harmonics * 4) size <<= 1;
+            int size = GetTableSize(data.Harmonics);
+            return BuildTable(data, key, mix, frequency, rate, below, above, new double[size], new double[size]);
+        }
+
+        private static float[] BuildTable(EngineSoundData data, int key, float mix, double frequency, int rate,
+            float below, float above, double[] real, double[] imag)
+        {
+            int size = real.Length;
             var table = new float[size + 1];
-            var real = new double[size];
-            var imag = new double[size];
             for (int h = 1; h <= data.Harmonics && h * frequency < rate * 0.48; h++)
             {
                 int index = key * data.Harmonics + h - 1;
@@ -428,6 +481,7 @@ namespace RpmSynth
         }
 
         private static float Unit(float x) => float.IsNaN(x) ? 0 : Math.Max(0, Math.Min(1, x));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static float Lerp(float a, float b, float mix) => a + (b - a) * mix;
     }
 }
