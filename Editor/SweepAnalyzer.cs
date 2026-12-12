@@ -665,7 +665,12 @@ namespace RpmSynth.Editor
             double harmonicLimit = Math.Min(MaximumHarmonicHz, rate * 0.44);
             int harmonics = Math.Max(BaseHarmonics, Math.Min(MaximumHarmonics,
                 (int)Math.Ceiling(harmonicLimit / (minimum * rpmToHz))));
-            int keys = Math.Max(3, Math.Min(180, (int)Math.Ceiling((maximum - minimum) / 40) + 1));
+            int rpmKeys = Math.Max(3, Math.Min(180, (int)Math.Ceiling((maximum - minimum) / 40) + 1));
+            // A slow sweep can change timbre substantially within a single 40 RPM interval.
+            // Aim for half-overlapping analysis windows, with a bound on profile memory.
+            double cycleSpan = cycles[to] - cycles[from];
+            int cycleKeys = Math.Min(240, (int)Math.Ceiling(cycleSpan / (WindowCycles * .5)) + 1);
+            int keys = Math.Max(rpmKeys, cycleKeys);
             var rpm = new float[keys];
             var cosine = new float[keys * harmonics];
             var sine = new float[cosine.Length];
@@ -740,8 +745,6 @@ namespace RpmSynth.Editor
                     weight += window[i];
                 }
                 EngineSoundFft.Transform(real, imag);
-                Array.Clear(harmonicWave, 0, harmonicWave.Length);
-                Array.Clear(harmonicImag, 0, harmonicImag.Length);
                 for (int h = 1; h <= harmonics && frequency * h < harmonicLimit; h++)
                 {
                     int bin = h * WindowCycles;
@@ -755,14 +758,10 @@ namespace RpmSynth.Editor
                         amplitude *= prominence * Math.Min(1, (harmonicLimit - frequency * h) / 650);
                     }
                     int index = key * harmonics + h - 1;
-                    float a = cosine[index] = (float)(real[bin] * amplitude);
-                    float b = sine[index] = (float)(-imag[bin] * amplitude);
-                    harmonicWave[h] = harmonicWave[harmonicWave.Length - h] = a * 0.5;
-                    harmonicImag[h] = -b * 0.5;
-                    harmonicImag[harmonicWave.Length - h] = b * 0.5;
+                    cosine[index] = (float)(real[bin] * amplitude);
+                    sine[index] = (float)(-imag[bin] * amplitude);
                 }
-                EngineSoundFft.Transform(harmonicWave, harmonicImag, inverse: true);
-                foreach (double sample in harmonicWave) peak = Math.Max(peak, Math.Abs(sample));
+                peak = Math.Max(peak, RebuildCycle(cosine, sine, key * harmonics, harmonics, harmonicWave, harmonicImag));
                 int phaseShift = key > 0 ? Align(cosine, sine, key, harmonics) : 0;
                 modulationAnalyzer.Extract(cycleSamples, harmonicWave, frequency, rate, phaseShift,
                     modulation, bandModulation, key);
@@ -775,6 +774,9 @@ namespace RpmSynth.Editor
             }
             if (peak < 0.001)
                 throw new InvalidOperationException("The selected section has too few prominent harmonics.");
+            // Densely overlapping windows already carry a continuous phase reference.
+            if (cycleSpan >= (rpmKeys - 1) * (WindowCycles * .5))
+                peak = StabilizePhases(cosine, sine, harmonics, harmonicWave, harmonicImag, peak, token);
             float gain = (float)Math.Min(16, 0.76 / peak);
             for (int i = 0; i < cosine.Length; i++)
             {
@@ -795,6 +797,58 @@ namespace RpmSynth.Editor
             return new EngineSoundData(revolutions, harmonics, rpm, cosine, sine, residual,
                 hasMechanical ? mechanical : null, residualSpectrum, hasAttacks ? attacks : null, modulation,
                 bandResidualModulation: bandModulation);
+        }
+
+        private static double RebuildCycle(float[] cosine, float[] sine, int offset, int harmonics,
+            double[] real, double[] imag)
+        {
+            Array.Clear(real, 0, real.Length);
+            Array.Clear(imag, 0, imag.Length);
+            for (int h = 1; h <= harmonics; h++)
+            {
+                int i = offset + h - 1;
+                real[h] = real[real.Length - h] = cosine[i] * .5;
+                imag[h] = -sine[i] * .5;
+                imag[imag.Length - h] = -imag[h];
+            }
+            EngineSoundFft.Transform(real, imag, inverse: true);
+            double peak = 0;
+            foreach (double sample in real) peak = Math.Max(peak, Math.Abs(sample));
+            return peak;
+        }
+
+        // A common cycle shift aligns the strongest orders, but individual partials can
+        // still cancel when adjacent tables are blended. Limit their phase separation
+        // to 60 degrees, keeping the measured magnitude at each key. Work on the final
+        // coefficients so the residual analyzers still subtract the original waveform.
+        private static double StabilizePhases(float[] cosine, float[] sine, int harmonics,
+            double[] real, double[] imag, double peak, CancellationToken token)
+        {
+            double cosLimit = Math.Cos(Tau / 6), sinLimit = Math.Sin(Tau / 6);
+            for (int offset = harmonics; offset < cosine.Length; offset += harmonics)
+            {
+                token.ThrowIfCancellationRequested();
+                bool changed = false;
+                for (int i = offset; i < offset + harmonics; i++)
+                {
+                    int previous = i - harmonics;
+                    double a = cosine[previous], b = sine[previous];
+                    double x = cosine[i], y = sine[i];
+                    double priorPower = a * a + b * b, power = x * x + y * y;
+                    if (power < 1e-18 || priorPower < 1e-18) continue;
+                    if (a * x + b * y >= cosLimit * Math.Sqrt(priorPower * power)) continue;
+                    double scale = Math.Sqrt(power / priorPower);
+                    double signedSin = a * y < b * x ? -sinLimit : sinLimit;
+                    cosine[i] = (float)((cosLimit * a - signedSin * b) * scale);
+                    sine[i] = (float)((cosLimit * b + signedSin * a) * scale);
+                    changed = true;
+                }
+                if (!changed) continue;
+
+                // Changing relative phases can raise the peak even at constant power.
+                peak = Math.Max(peak, RebuildCycle(cosine, sine, offset, harmonics, real, imag));
+            }
+            return peak;
         }
 
         private static double Power(double[] real, double[] imag, int bin) =>
