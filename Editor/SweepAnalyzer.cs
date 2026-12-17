@@ -29,6 +29,8 @@ namespace RpmSynth.Editor
         {
             public EngineSoundData Data;
             public float[] Times, TrackedRpm, Strength;
+            public float[] Shifts = Array.Empty<float>();
+            public int[] SweepStarts = { 0 };
             public float[][] Spectrogram;
             public float SpectrogramMaxHz;
             public int TrackingOrder;
@@ -36,6 +38,7 @@ namespace RpmSynth.Editor
             public int SupportingOrder;
             public TrackingOrderSource TrackingSource;
             public bool CorrectedHarmonicJump;
+            public int RecoveredSegments;
         }
 
         private const int CandidateCount = 320;
@@ -238,6 +241,10 @@ namespace RpmSynth.Editor
                 RefineTrack(result.TrackedRpm, speeds, scores);
             else
                 SmoothPinnedTrack(result.TrackedRpm, pins);
+            result.RecoveredSegments = RecoverOrderSwitches(result, reduced, rate, revolutions,
+                speeds, parents, pins, from, to, dt, token);
+            result.CorrectedHarmonicJump |= result.RecoveredSegments > 0;
+            RefineHarmonics(result, reduced, rate, revolutions, dt, from, to, pins, token);
             result.Data = Extract(mono, sampleRate, revolutions, result, from, to, dt, token);
             return result;
         }
@@ -386,6 +393,51 @@ namespace RpmSynth.Editor
                 double side = Math.Max(1.3 * Resolution, bin * .025);
                 double off = (Sample(power, bin - side) + Sample(power, bin + side)) * .5;
                 return Math.Log(1 + Sample(power, bin) / (floor + .32 * off));
+            }
+
+            // Count distinct spectral lines instead of giving the loudest ridge a veto.
+            // A genuine change of engine speed moves all orders together.
+            private readonly double[] peaks = new double[SpectrumSize / 2];
+            private readonly double[] weights = new double[SpectrumSize / 2];
+            private int count;
+            public int PeakCount => count;
+
+            public void FindPeaks()
+            {
+                double maximum = 0;
+                for (int i = 1; i < power.Length; i++) maximum = Math.Max(maximum, power[i]);
+                double threshold = Math.Max(4 * floor, .045 * maximum);
+                count = 0;
+                for (int i = (int)Math.Ceiling(2 * Resolution); i < power.Length - 1; i++)
+                {
+                    double a = power[i - 1], b = power[i], c = power[i + 1];
+                    if (b < threshold || b <= a || b <= c) continue;
+                    peaks[count] = i + .5 * (c - a) / (2 * b - a - c);
+                    weights[count++] = Math.Min(1, b / (.15 * maximum));
+                }
+            }
+
+            public double Agreement(double spacing)
+            {
+                double score = 0, strongest = 0;
+                int previous = 0;
+                double width = Math.Min(.2, Math.Max(.07, .65 * Resolution / spacing));
+                for (int i = 0; i < count; i++)
+                {
+                    double order = peaks[i] / spacing;
+                    int nearest = (int)(order + .5);
+                    if (nearest > 48) break;
+                    double distance = Math.Abs(order - nearest) / width;
+                    if (nearest == 0 || distance >= 1) continue;
+                    if (nearest != previous)
+                    {
+                        score += strongest;
+                        strongest = 0;
+                        previous = nearest;
+                    }
+                    strongest = Math.Max(strongest, weights[i] * (1 - distance * distance));
+                }
+                return score + strongest;
             }
         }
 
@@ -623,6 +675,151 @@ namespace RpmSynth.Editor
             return best;
         }
 
+        // A switch from order h to h+1 looks like a 1/h RPM rise. Check only
+        // suspicious sweeps, including ones with manually specified points.
+        private static int RecoverOrderSwitches(Result result, float[] samples, double rate, int revolutions,
+            float[] speeds, ushort[,] parents, TrackingPin[] pins, int from, int to, double dt, CancellationToken token)
+        {
+            var rpm = result.TrackedRpm;
+            int order = result.TrackingOrder;
+            int span = Math.Max(2, (int)Math.Round(.1 / dt));
+            var jumps = new List<int>();
+            for (int i = from; i + span <= to; i++)
+            {
+                double rise = rpm[i + span] - rpm[i];
+                double adjacent = Math.Max(rpm[i] - rpm[Math.Max(from, i - span)],
+                    rpm[Math.Min(to, i + 2 * span)] - rpm[i + span]);
+                if (rise * order > .46 * rpm[i] && rise > 2 * adjacent)
+                    jumps.Add(i + span / 2);
+            }
+            if (jumps.Count == 0) return 0;
+
+            var spectrum = new OrderSpectrum(rate);
+            double bins = spectrum.BinsPerHz / (60 * revolutions);
+            var previous = new double[speeds.Length];
+            var current = new double[speeds.Length];
+            // Search a second monotone path. Relative velocity makes a jump between
+            // the same two orders cost as much near idle as it does near redline.
+            var confirmed = new bool[rpm.Length, speeds.Length];
+            var locked = new bool[rpm.Length];
+            int pin = 0;
+            for (int i = from; i <= to; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                while (pin < pins.Length && pins[pin].Frame < i) pin++;
+                locked[i] = pin < pins.Length && pins[pin].Frame == i;
+                float lower = pin == 0 ? speeds[0] : pins[pin - 1].Rpm;
+                float upper = pin == pins.Length ? speeds[speeds.Length - 1] : pins[pin].Rpm;
+                spectrum.Read(samples, (int)Math.Round(result.Times[i] * rate));
+                spectrum.FindPeaks();
+                double original = spectrum.Agreement(rpm[i] * bins);
+                // Bound the influence of coincidental matches in a dense spectrum.
+                double scale = 6.0 / Math.Max(6, spectrum.PeakCount);
+                int first = 0;
+                for (int k = 0; k < speeds.Length; k++)
+                {
+                    float speed = speeds[k];
+                    current[k] = double.NegativeInfinity;
+                    if (speed < lower || speed > upper || (locked[i] && speed != rpm[i])) continue;
+                    double spacing = speed * bins;
+                    double offset = Math.Abs(Math.Log(speed / rpm[i]));
+                    double support = spectrum.Agreement(spacing);
+                    double ridge = spectrum.RidgeStrength(spacing * order);
+                    double close = Math.Max(0, 1 - offset * order * 4);
+                    double value = support * scale + Math.Min(2.5, ridge) + .25 * (close - offset);
+                    // Require at least three distinct orders, plus either an improvement
+                    // in agreement or a clear peak on the requested line.
+                    confirmed[i, k] = support >= 2.4 && (support > original + .4 || ridge > 1.5);
+                    if (i == from)
+                    {
+                        current[k] = value;
+                        continue;
+                    }
+                    while (first < k && speeds[k] - speeds[first] > 20000 * dt) first++;
+                    double best = double.NegativeInfinity;
+                    for (int j = first; j <= k; j++)
+                    {
+                        double rise = (speed - speeds[j]) / speed / dt;
+                        double cost = previous[j] - 4 * rise * rise;
+                        if (cost <= best) continue;
+                        best = cost;
+                        parents[i, k] = (ushort)j;
+                    }
+                    current[k] = best + value;
+                }
+                (previous, current) = (current, previous);
+            }
+            int candidate = 0;
+            for (int k = 1; k < speeds.Length; k++)
+                if (previous[k] > previous[candidate]) candidate = k;
+            if (double.IsNegativeInfinity(previous[candidate])) return 0;
+            var alternate = new float[rpm.Length];
+            var supported = new bool[rpm.Length];
+            for (int i = to; i >= from; i--)
+            {
+                alternate[i] = speeds[candidate];
+                supported[i] = confirmed[i, candidate];
+                candidate = parents[i, candidate];
+            }
+
+            return MergeSupportedSegments(rpm, alternate, supported, locked, jumps, from, to, order, span);
+        }
+
+        private static int MergeSupportedSegments(float[] rpm, float[] alternate, bool[] supported,
+            bool[] locked, List<int> jumps, int from, int to, int order, int span)
+        {
+            // Measure disagreement in fractions of the distance to the next order.
+            // Short discrepancies also occur when a genuine acceleration gets smoothed.
+            int recovered = 0;
+            for (int first = from; first <= to; first++)
+            {
+                if (locked[first] || Math.Abs(rpm[first] / alternate[first] - 1) * order < .15) continue;
+                int last = first, divergent = 0;
+                int sign = Math.Sign(alternate[first] - rpm[first]);
+                for (int i = first; i <= to && i <= last + span; i++)
+                {
+                    if (locked[i]) break;
+                    double offset = (alternate[i] - rpm[i]) / alternate[i] * order;
+                    if (Math.Abs(offset) < .15) continue;
+                    if (Math.Sign(offset) != sign) break;
+                    if (Math.Abs(offset) > .4) divergent++;
+                    last = i;
+                }
+
+                int left = first, right = last;
+                first = last;
+                bool edge = left <= from + span || right >= to - span;
+                if (divergent < 2 * span && !(edge && right - left >= span)) continue;
+                if (!jumps.Exists(j => j >= left - 3 * span && j <= right + 3 * span)) continue;
+                int good = 0;
+                for (int i = left; i <= right; i++)
+                    if (supported[i]) good++;
+                if (good < Math.Max(span, (right - left + 1) * .35)) continue;
+
+                // Require a shared stretch next to the switch. A different harmonic
+                // for the entire sweep would silently change the RPM scale.
+                int shared = 0;
+                for (int i = Math.Max(from, left - 3 * span); i <= Math.Min(to, right + 3 * span); i++)
+                    if ((i < left || i > right) && Math.Abs(rpm[i] / alternate[i] - 1) * order < .25) shared++;
+                if (shared < span) continue;
+
+                // Join without a decrease or a short spur at the edge of the selection.
+                while (left > from && !locked[left - 1] && (left <= from + span || rpm[left - 1] > alternate[left])) left--;
+                while (right < to && !locked[right + 1] && (right >= to - span || rpm[right + 1] < alternate[right])) right++;
+                float minimum = left == from ? alternate[left] : rpm[from];
+                float maximum = right == to ? alternate[right] : rpm[to];
+                if (maximum - minimum < 100) continue;
+                Array.Copy(alternate, left, rpm, left, right - left + 1);
+                if (left == from)
+                    for (int i = 0; i < from; i++) rpm[i] = minimum;
+                if (right == to)
+                    for (int i = to + 1; i < rpm.Length; i++) rpm[i] = maximum;
+                recovered++;
+                first = right;
+            }
+            return recovered;
+        }
+
         private static void RefineTrack(float[] rpm, float[] speeds, float[,] scores)
         {
             var local = new float[rpm.Length];
@@ -649,6 +846,162 @@ namespace RpmSynth.Editor
                     weightSum += weight;
                 }
                 rpm[i] = Math.Max(i == 0 ? 0 : rpm[i - 1], value / weightSum);
+            }
+        }
+
+        // Check the coarse path against several lines in crank-angle space. This is
+        // a small pitch correction, never a new choice of cylinder count or order.
+        private static void RefineHarmonics(Result result, float[] samples, double rate, int revolutions,
+            double dt, int from, int to, TrackingPin[] pins, CancellationToken token)
+        {
+            var rpm = result.TrackedRpm;
+            var cycles = new double[rpm.Length];
+            var delta = new double[rpm.Length];
+            var quality = new double[rpm.Length];
+            var candidate = (float[])rpm.Clone();
+            var window = new OrderWindow();
+            double totalImprovement = 0, largestImprovement = 0;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = 1; i < cycles.Length; i++)
+                    cycles[i] = cycles[i - 1] + (candidate[i - 1] + candidate[i]) * dt / (120 * revolutions);
+                for (int i = from + 1; i < to; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (cycles[i] < 2 || cycles[i] + 2 > cycles[cycles.Length - 1])
+                    {
+                        delta[i] = 0;
+                        continue;
+                    }
+                    double score = window.Measure(samples, rate, result.Times, cycles, i);
+                    if (pass == 0)
+                    {
+                        quality[i] = score;
+                        delta[i] = rpm[i] * window.Correction();
+                    }
+                    else
+                    {
+                        // Back off wherever retiming failed to concentrate power at integer orders.
+                        double improvement = score - quality[i];
+                        totalImprovement += improvement;
+                        largestImprovement = Math.Max(largestImprovement, improvement);
+                        delta[i] *= Math.Min(1, Math.Max(0, improvement / .005));
+                    }
+                }
+                foreach (var pin in pins) delta[pin.Frame] = 0;
+                for (int i = from + 1; i < to; i++)
+                    candidate[i] = rpm[i] + (float)((delta[i - 1] + 2 * delta[i] + delta[i + 1]) * .25);
+                int left = from;
+                foreach (var pin in pins)
+                {
+                    if (pin.Frame <= from || pin.Frame >= to) continue;
+                    candidate[pin.Frame] = rpm[pin.Frame];
+                    MakeMonotone(candidate, left, pin.Frame);
+                    left = pin.Frame;
+                }
+                MakeMonotone(candidate, left, to);
+            }
+            // Avoid rephasing an already clean sweep for a marginal improvement.
+            if (totalImprovement > 0 && (totalImprovement / (to - from) >= .002 || largestImprovement >= .04))
+                Array.Copy(candidate, rpm, rpm.Length);
+        }
+
+        // Pool neighboring violations instead of letting one high estimate push all later frames up.
+        private static void MakeMonotone(float[] values, int first, int last)
+        {
+            for (int i = first + 1; i < last; i++)
+            {
+                float v = Math.Max(values[first], Math.Min(values[last], values[i]));
+                int start = i;
+                double sum = v;
+                while (start > first + 1 && values[start - 1] > v)
+                {
+                    float previous = values[start - 1];
+                    do { sum += values[--start]; }
+                    while (start > first + 1 && values[start - 1] == previous);
+                    v = (float)(sum / (i - start + 1));
+                }
+                for (int j = start; j <= i; j++) values[j] = v;
+            }
+        }
+
+        private sealed class OrderWindow
+        {
+            private const int Length = 1024, Spacing = 16, Orders = 32;
+            private readonly double[] real = new double[4096], imag = new double[4096], window = new double[Length];
+            private readonly double[] shifts = new double[Orders], weights = new double[Orders];
+
+            public OrderWindow()
+            {
+                for (int i = 0; i < Length; i++) window[i] = Hann(i, Length);
+            }
+
+            public double Measure(float[] samples, double rate, float[] time, double[] cycles, int frame)
+            {
+                int j = frame;
+                while (j > 0 && cycles[j] > cycles[frame] - 2) j--;
+                for (int i = 0; i < Length; i++)
+                {
+                    double phase = cycles[frame] - 2 + i * (4.0 / Length);
+                    while (j < cycles.Length - 2 && cycles[j + 1] < phase) j++;
+                    double mix = (phase - cycles[j]) / (cycles[j + 1] - cycles[j]);
+                    double p = (time[j] + mix * (time[j + 1] - time[j])) * rate;
+                    real[i] = window[i] * ReadSample(samples, (int)p, p - (int)p);
+                }
+                Array.Clear(real, Length, real.Length - Length);
+                Array.Clear(imag, 0, imag.Length);
+                EngineSoundFft.Transform(real, imag);
+                double periodic = 0, total = 0;
+                for (int bin = Spacing / 2; bin < (Orders + .5) * Spacing; bin += 4)
+                {
+                    double power = Power(real, imag, bin);
+                    if (bin % Spacing == 0) periodic += power;
+                    total += power;
+                }
+                return periodic / (total + 1e-16);
+            }
+
+            public double Correction()
+            {
+                int count = 0;
+                double strongest = 0;
+                for (int h = 2; h <= Orders; h++)
+                {
+                    int center = Spacing * h, peak = center;
+                    for (int k = center - 6; k <= center + 6; k++)
+                        if (Power(real, imag, k) > Power(real, imag, peak)) peak = k;
+                    double a = Power(real, imag, peak - 1), b = Power(real, imag, peak), c = Power(real, imag, peak + 1);
+                    if (b < 1e-12 || a >= b || c >= b) continue;
+                    double shift = (peak - center + .5 * (c - a) / (2 * b - a - c)) / center;
+                    if (Math.Abs(shift) > .04) continue;
+                    shifts[count] = shift;
+                    weights[count] = Math.Sqrt(b);
+                    strongest = Math.Max(strongest, weights[count]);
+                    count++;
+                }
+                // Cap each vote so that a single loud or unrelated peak cannot steer the path.
+                double total = 0, bestWeight = 0, best = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    weights[i] = weights[i] < .08 * strongest ? 0 : Math.Min(weights[i], .35 * strongest);
+                    total += weights[i];
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    int votes = 0;
+                    double weight = 0, sum = 0;
+                    for (int j = 0; j < count; j++)
+                    {
+                        if (weights[j] == 0 || Math.Abs(shifts[j] - shifts[i]) > .006) continue;
+                        votes++;
+                        weight += weights[j];
+                        sum += shifts[j] * weights[j];
+                    }
+                    if (votes < 2 || weight <= bestWeight || weight < .6 * total) continue;
+                    best = sum / weight;
+                    bestWeight = weight;
+                }
+                return best;
             }
         }
 
@@ -696,6 +1049,7 @@ namespace RpmSynth.Editor
             var sourceReal = new double[noiseReal.Length];
             var sourceImag = new double[noiseReal.Length];
             var sourcePower = new double[EngineResidualNoise.BandCount];
+            var background = new ResidualEstimate(keys);
             for (int i = 0; i < window.Length; i++) window[i] = Hann(i, window.Length);
 
             int center = from;
@@ -771,6 +1125,8 @@ namespace RpmSynth.Editor
                 ExtractNoiseSpectrum(samples, rate, harmonicWave, result.Times[0], track, cycles, dt,
                     rpmToHz, firstCycle, firstPosition, lastPosition, noiseReal, noiseImag, sourceReal,
                     sourceImag, sourcePower, residualSpectrum, key * EngineResidualNoise.BandCount);
+                if (firstPosition >= 0 && lastPosition < samples.Length - 1)
+                    background.Measure(key, centerCycle, frequency, real, imag, harmonicLimit);
             }
             if (peak < 0.001)
                 throw new InvalidOperationException("The selected section has too few prominent harmonics.");
@@ -778,6 +1134,7 @@ namespace RpmSynth.Editor
             if (cycleSpan >= (rpmKeys - 1) * (WindowCycles * .5))
                 peak = StabilizePhases(cosine, sine, harmonics, harmonicWave, harmonicImag, peak, token);
             float gain = (float)Math.Min(16, 0.76 / peak);
+            float[] partials = background.Separate(residualSpectrum, gain);
             for (int i = 0; i < cosine.Length; i++)
             {
                 cosine[i] *= gain;
@@ -796,7 +1153,116 @@ namespace RpmSynth.Editor
             }
             return new EngineSoundData(revolutions, harmonics, rpm, cosine, sine, residual,
                 hasMechanical ? mechanical : null, residualSpectrum, hasAttacks ? attacks : null, modulation,
-                bandResidualModulation: bandModulation);
+                bandResidualModulation: bandModulation, partials: partials);
+        }
+
+        // A four-cycle Hann transform has nulls halfway between integer orders.
+        // Measure those bins before subtracting the reconstructed waveform, so a
+        // phase mismatch in that subtraction cannot set the entire noise floor.
+        private sealed class ResidualEstimate
+        {
+            private const int Bands = EngineResidualNoise.BandCount;
+            private readonly double[] floor, centers, orders, amplitudes, frequencies;
+
+            public ResidualEstimate(int keys)
+            {
+                floor = new double[keys * Bands];
+                centers = new double[keys];
+                orders = new double[keys];
+                amplitudes = new double[keys];
+                frequencies = new double[keys];
+            }
+
+            public void Measure(int key, double cycle, double frequency, double[] real, double[] imag, double limit)
+            {
+                centers[key] = cycle;
+                frequencies[key] = frequency;
+                double peak = 0;
+                // Skip incomplete bands and very sparse estimates. The other bands
+                // retain the original time-domain residual, including transients.
+                for (int band = 0; band < Bands && EngineResidualNoise.UpperEdge(band) <= limit; band++)
+                {
+                    int start = Math.Max(0, (int)Math.Ceiling(EngineResidualNoise.LowerEdge(band) / frequency - .5));
+                    int end = (int)Math.Ceiling(EngineResidualNoise.UpperEdge(band) / frequency - .5);
+                    if (end > MaximumHarmonics) break;
+                    double sum = 0;
+                    for (int h = start; h < end; h++)
+                    {
+                        int bin = h * WindowCycles + WindowCycles / 2;
+                        double power = Power(real, imag, bin);
+                        sum += power;
+                        if (power <= peak || h < 2 || h > BaseHarmonics) continue;
+                        // Remove the Hann side bins of adjacent integer orders before
+                        // testing a peak, otherwise a strong neighbor hides a real line.
+                        double left = SidePower(real, imag, bin - 1, bin - 2);
+                        double right = SidePower(real, imag, bin + 1, bin + 2);
+                        if (Math.Max(left, right) > .65 * power || Math.Min(left, right) < .06 * power) continue;
+                        peak = power;
+                        double offset = 2 * (Math.Sqrt(right) - Math.Sqrt(left)) /
+                            (Math.Sqrt(left) + 2 * Math.Sqrt(power) + Math.Sqrt(right));
+                        orders[key] = (bin + offset) / WindowCycles;
+                        amplitudes[key] = 4 * Math.Sqrt(power) / AnalysisFftSize;
+                    }
+                    // Hann mean square = 3/8. One inter-order sample represents four bins.
+                    if (end - start >= 4)
+                        floor[key * Bands + band] = Math.Sqrt(sum * (2 * WindowCycles / .375)) / AnalysisFftSize;
+                }
+            }
+
+            private static double SidePower(double[] real, double[] imag, int bin, int orderBin)
+            {
+                double a = real[bin] + .5 * real[orderBin];
+                double b = imag[bin] + .5 * imag[orderBin];
+                return a * a + b * b;
+            }
+
+            public float[] Separate(float[] levels, float gain)
+            {
+                float[] partials = null;
+                for (int i = 0; i < orders.Length; i++)
+                {
+                    if (orders[i] == 0) continue;
+                    int band = EngineResidualNoise.GetBand(orders[i] * frequencies[i]);
+                    if (band < 0 || amplitudes[i] < .71 * levels[i * Bands + band]) orders[i] = 0;
+                }
+                for (int first = 0; first < orders.Length; first++)
+                {
+                    if (orders[first] == 0) continue;
+                    int last = first;
+                    while (last + 1 < orders.Length && Math.Abs(orders[last + 1] - orders[first]) < .06) last++;
+                    // Closely spaced RPM keys may cover virtually the same audio.
+                    if (first > 0 && partials != null && partials[2 * (first - 1)] != 0) first++;
+                    if (last - first >= 2 && centers[last] - centers[first] >= WindowCycles)
+                    {
+                        for (int i = first; i <= last; i++)
+                        {
+                            int band = EngineResidualNoise.GetBand(orders[i] * frequencies[i]);
+                            if (band < 0) continue;
+                            int index = i * Bands + band;
+                            double power = levels[index] * levels[index];
+                            // Transfer energy out of the noise band, leaving a diffuse background.
+                            double tonal = Math.Min(.8 * power, .5 * amplitudes[i] * amplitudes[i]);
+                            partials ??= new float[2 * orders.Length];
+                            partials[2 * i] = (float)orders[i];
+                            partials[2 * i + 1] = (float)Math.Sqrt(2 * tonal) * gain;
+                            levels[index] = (float)Math.Sqrt(power - tonal);
+                        }
+                    }
+                    first = last;
+                }
+                for (int index = Bands; index < levels.Length - Bands; index++)
+                {
+                    double estimate = floor[index];
+                    float measured = levels[index];
+                    if (estimate <= 0 || measured <= estimate * 1.25) continue;
+                    // Reduce isolated excess only if BOTH neighboring keys and the
+                    // independent floor disagree. Never erase a sustained resonance.
+                    double neighbor = Math.Max(levels[index - Bands], levels[index + Bands]);
+                    double ceiling = Math.Max(estimate * 1.25, neighbor * 1.25);
+                    if (measured > ceiling) levels[index] = (float)Math.Max(.8 * measured, ceiling);
+                }
+                return partials;
+            }
         }
 
         private static double RebuildCycle(float[] cosine, float[] sine, int offset, int harmonics,

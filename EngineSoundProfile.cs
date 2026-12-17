@@ -17,6 +17,7 @@ namespace RpmSynth
         [SerializeField, HideInInspector] private float[] bandResidualModulation;
         [SerializeField, HideInInspector] private float[] mechanicalEnvelope;
         [SerializeField, HideInInspector] private float[] resonantAttacks;
+        [SerializeField, HideInInspector] private float[] partials;
         [SerializeField, HideInInspector] private float backgroundTrimDb;
         [SerializeField, HideInInspector] private bool hasSavedBackgroundTrim;
         [SerializeField, HideInInspector] private float noiseAndVariation;
@@ -76,6 +77,7 @@ namespace RpmSynth
             bandResidualModulation = data.BandResidualModulation;
             mechanicalEnvelope = data.MechanicalEnvelope;
             resonantAttacks = data.ResonantAttacks;
+            partials = data.Partials;
         }
 
         private void OnValidate() => prepared = null;
@@ -86,7 +88,7 @@ namespace RpmSynth
                 throw new InvalidOperationException("Generate the engine profile from a recording first.");
             return new EngineSoundData(revolutionsPerCycle, harmonicCount, rpm, cosine, sine, residual,
                 mechanicalEnvelope, residualSpectrum, resonantAttacks, residualModulation, focusedResidualModulation,
-                bandResidualModulation);
+                bandResidualModulation, partials);
         }
     }
 }

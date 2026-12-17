@@ -178,9 +178,12 @@ namespace RpmSynth
 
         internal float Render(float[] levels, int key, int nextKey, float mix, uint seed, out float attack,
             float bodyModulation = 1, float highModulation = 1, float focusedPower = -1,
-            float[] bandPower = null, double phase = 0)
+            float[] bandPower = null, double phase = 0, float below = 0)
         {
             float sum = 0;
+            // The residual stays in fixed Hz bands while harmonic frequencies fall.
+            // Soften the upper bands by up to another 3.1 dB, preserving attack excitation.
+            float upperGain = 1f - .30f * below;
             float high = 0, highPower = 0;
             int left = key * BandCount, right = nextKey * BandCount;
             const int phaseBins = EngineSoundData.NoisePhaseBins;
@@ -218,12 +221,13 @@ namespace RpmSynth
                     float highEnergy = modulation * modulation;
                     modulation = (float)Math.Sqrt(highEnergy + (focusedPower - highEnergy) * FocusWeights[i]);
                 }
-                sum += value * modulation;
                 if (Edges[i] >= 1600)
                 {
                     high += value;
                     highPower += level * level;
+                    value *= upperGain;
                 }
+                sum += value * modulation;
             }
             // Reuse the measured upper spectrum for phase-gated attacks so they cannot add a white hiss.
             attack = high / Math.Max(0.005f, (float)Math.Sqrt(highPower));

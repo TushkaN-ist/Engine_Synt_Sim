@@ -9,7 +9,7 @@ namespace RpmSynth.Editor
 {
     public sealed partial class EngineSoundWindow
     {
-        private enum SpectrumTool { Range, CorrectTrack, Pair }
+        private enum SpectrumTool { Range, CorrectTrack, Pair, Shifts }
         private enum RangeEdge { None, Start, End }
 
         private const float RangeGripRadius = 12;
@@ -215,7 +215,7 @@ namespace RpmSynth.Editor
                 return;
             }
 
-            var nextTool = (SpectrumTool)GUILayout.Toolbar((int)spectrumTool, SpectrumTools);
+            var nextTool = (SpectrumTool)GUILayout.Toolbar((int)spectrumTool, multipleSweeps ? MultiTools : SpectrumTools);
             if (nextTool != spectrumTool)
             {
                 spectrumTool = nextTool;
@@ -225,10 +225,12 @@ namespace RpmSynth.Editor
             {
                 SpectrumTool.Range => "Drag the highlighted handles to trim the range, or drag anywhere else to start a new selection.",
                 SpectrumTool.CorrectTrack => "Click or drag to put a point on the ridge. Right-click a point to remove it.",
+                SpectrumTool.Shifts => "Click to add a shift. Drag a pink marker to move it. Right-click to remove it. Shaded audio is excluded.",
                 _ => pendingPairPoint.HasValue ? "Click the higher line at the marked time."
                     : "Click the lower of two lines at a time where both are visible."
             };
             EditorGUILayout.LabelField(hint, EditorStyles.wordWrappedMiniLabel);
+            if (multipleSweeps) DrawShiftControls();
             if (spectrumTool == SpectrumTool.Pair)
                 orderGap = EditorGUILayout.IntSlider(new GUIContent("Order Gap",
                     "Use 1 for adjacent engine orders. Increase it if orders between the chosen lines are missing."),
@@ -359,6 +361,11 @@ namespace RpmSynth.Editor
                     e.Use();
                     Repaint();
                 }
+                return;
+            }
+            if (spectrumTool == SpectrumTool.Shifts)
+            {
+                HandleShiftInput(plot, id, time);
                 return;
             }
             if (e.type == EventType.MouseDown && inside)
@@ -559,7 +566,7 @@ namespace RpmSynth.Editor
             from = start;
             to = end;
             pendingPairPoint = null;
-            ClearResult();
+            AnalysisSettingsChanged();
         }
 
         private void SetTimeView(float start, float end)
@@ -621,6 +628,7 @@ namespace RpmSynth.Editor
 
             GUI.BeginGroup(plot);
             var local = new Rect(0, 0, plot.width, plot.height);
+            if (multipleSweeps) DrawShiftMarkers(local);
             Handles.BeginGUI();
             var oldColor = Handles.color;
             if (result != null)
@@ -655,7 +663,7 @@ namespace RpmSynth.Editor
             }
             if (spectrumDragging && spectrumTool == SpectrumTool.CorrectTrack)
                 DrawDot(local, top, draggedGuide.x, draggedGuide.y * VisualTrackingOrder, GuideColor);
-            if (useRpmAnchors)
+            if (AnchorsEnabled)
             {
                 float hzPerRpm = VisualTrackingOrder / (60f * Revolutions);
                 DrawDot(local, top, from, startRpm * hzPerRpm, PairColor);
@@ -690,15 +698,19 @@ namespace RpmSynth.Editor
             float hzPerRpm = order / (60f * result.Data.RevolutionsPerCycle);
             Handles.color = color;
             int stride = Mathf.Max(1, result.Times.Length / 220);
-            var previous = PlotPoint(plot, top, from + result.Times[0], result.TrackedRpm[0] * hzPerRpm);
-            for (int i = 1; i < result.Times.Length;)
+            for (int sweep = 0; sweep < result.SweepStarts.Length; sweep++)
             {
-                var next = PlotPoint(plot, top, from + result.Times[i], result.TrackedRpm[i] * hzPerRpm);
-                if (next.x >= plot.x && previous.x <= plot.xMax && (next.y >= plot.y || previous.y >= plot.y))
-                    Handles.DrawLine(previous, next, width);
-                previous = next;
-                if (i == result.Times.Length - 1) break;
-                i = Mathf.Min(result.Times.Length - 1, i + stride);
+                int start = result.SweepStarts[sweep];
+                int end = (sweep + 1 < result.SweepStarts.Length ? result.SweepStarts[sweep + 1] : result.Times.Length) - 1;
+                var previous = PlotPoint(plot, top, from + result.Times[start], result.TrackedRpm[start] * hzPerRpm);
+                for (int i = start; i < end;)
+                {
+                    i = Mathf.Min(end, i + stride);
+                    var next = PlotPoint(plot, top, from + result.Times[i], result.TrackedRpm[i] * hzPerRpm);
+                    if (next.x >= plot.x && previous.x <= plot.xMax && (next.y >= plot.y || previous.y >= plot.y))
+                        Handles.DrawLine(previous, next, width);
+                    previous = next;
+                }
             }
         }
 

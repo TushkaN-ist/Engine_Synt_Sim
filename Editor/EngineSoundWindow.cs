@@ -51,7 +51,9 @@ namespace RpmSynth.Editor
         private void OnGUI()
         {
             scroll = EditorGUILayout.BeginScrollView(scroll);
-            EditorGUILayout.HelpBox("Choose one smooth sweep from idle to high RPM without gear changes or throttle lift.", MessageType.Info);
+            EditorGUILayout.HelpBox(multipleSweeps
+                ? "Select rising sweeps from the same engine. Gear changes are excluded from the merged profile."
+                : "Select one continuous acceleration, or use Multiple Sweeps for a recording with gear changes.", MessageType.Info);
             using (new EditorGUI.DisabledScope(analysis != null))
             {
                 EditorGUI.BeginChangeCheck();
@@ -65,12 +67,13 @@ namespace RpmSynth.Editor
                 if (GUILayout.Button("Import WAV…")) ImportWav();
                 if (recording != null)
                 {
+                    DrawAnalysisMode();
                     EditorGUI.BeginChangeCheck();
                     cylinders = EditorGUILayout.IntSlider(new GUIContent("Cylinders",
                         "Sets the default harmonic for RPM tracking. A tracking harmonic selected manually or from RPM anchors takes priority."),
                         cylinders, 1, 16);
                     stroke = EditorGUILayout.Popup("Engine Cycle", stroke, new[] { "Four-Stroke", "Two-Stroke" });
-                    if (EditorGUI.EndChangeCheck()) ClearResult();
+                    if (EditorGUI.EndChangeCheck()) AnalysisSettingsChanged();
                     analysisSettingsOpen = EditorGUILayout.Foldout(analysisSettingsOpen, "Analysis Settings", true);
                     if (analysisSettingsOpen) DrawAnalysisSettings();
                     DrawSpectrumWorkspace();
@@ -80,7 +83,7 @@ namespace RpmSynth.Editor
             }
             if (analysis != null)
             {
-                EditorGUILayout.HelpBox("Tracking RPM and extracting harmonics…", MessageType.Info);
+                EditorGUILayout.HelpBox(detectOnly ? "Finding gear changes…" : "Tracking RPM and extracting harmonics…", MessageType.Info);
                 if (GUILayout.Button("Cancel")) cancellation.Cancel();
             }
             if (result != null)
@@ -110,14 +113,14 @@ namespace RpmSynth.Editor
                 EditorGUI.BeginChangeCheck();
                 from = EditorGUILayout.FloatField("Start Time (s)", from);
                 to = EditorGUILayout.FloatField("End Time (s)", to);
-                useRpmAnchors = EditorGUILayout.Toggle("Use RPM Anchors", useRpmAnchors);
-                if (useRpmAnchors) DrawRpmAnchors();
+                if (!multipleSweeps) useRpmAnchors = EditorGUILayout.Toggle("Use RPM Anchors", useRpmAnchors);
+                if (AnchorsEnabled) DrawRpmAnchors();
                 else
                 {
                     minimum = EditorGUILayout.FloatField("Minimum Search RPM", minimum);
                     maximum = EditorGUILayout.FloatField("Maximum Search RPM", maximum);
                 }
-                if (EditorGUI.EndChangeCheck()) ClearResult();
+                if (EditorGUI.EndChangeCheck()) AnalysisSettingsChanged();
 
                 advancedAnalysisOpen = EditorGUILayout.Foldout(advancedAnalysisOpen, "Advanced", true);
                 if (advancedAnalysisOpen)
@@ -129,7 +132,7 @@ namespace RpmSynth.Editor
                             trackingHarmonic = Mathf.Clamp(EditorGUILayout.IntField(new GUIContent("Tracking Harmonic",
                                 "Use 0 for automatic selection. Remove the harmonic pair to use a numeric override."),
                                 trackingHarmonic), 0, 32);
-                        if (EditorGUI.EndChangeCheck()) ClearResult();
+                        if (EditorGUI.EndChangeCheck()) AnalysisSettingsChanged();
                     }
                 }
             }
@@ -170,8 +173,10 @@ namespace RpmSynth.Editor
             var keys = result.Data.Rpm;
             float low = keys[0], high = keys[keys.Length - 1];
             EditorGUILayout.Space();
-            string rangeLabel = useRpmAnchors ? "Anchored RPM Range" : "Detected RPM Range";
+            string rangeLabel = AnchorsEnabled ? "Anchored RPM Range" : "Detected RPM Range";
             EditorGUILayout.LabelField($"{rangeLabel} {low:F0}–{high:F0} RPM", EditorStyles.boldLabel);
+            if (multipleSweeps)
+                EditorGUILayout.LabelField("Sweeps in Profile", result.SweepStarts.Length.ToString());
             string trackingSource = result.TrackingSource switch
             {
                 SweepAnalyzer.TrackingOrderSource.RpmAnchors => "RPM anchors",
@@ -182,7 +187,9 @@ namespace RpmSynth.Editor
             EditorGUILayout.LabelField("Tracking Harmonic", $"{result.TrackingOrder} ({trackingSource})");
             if (result.SupportingOrder > 0)
                 EditorGUILayout.LabelField("Supporting Harmonic", $"{result.SupportingOrder} (automatic)");
-            if (!useRpmAnchors && (low <= minimum * 1.04f || high >= maximum * 0.97f))
+            if (result.RecoveredSegments > 0)
+                EditorGUILayout.LabelField("Stabilized Segments", result.RecoveredSegments.ToString());
+            if (!AnchorsEnabled && (low <= minimum * 1.04f || high >= maximum * 0.97f))
                 EditorGUILayout.HelpBox("The RPM track is close to a search limit. Check the green line on the spectrogram.", MessageType.Warning);
 
             rpmMappingOpen = EditorGUILayout.Foldout(rpmMappingOpen, "RPM Mapping", true);
@@ -349,6 +356,7 @@ namespace RpmSynth.Editor
             from = 0;
             to = recording == null ? 0 : recording.length;
             rpmCheckpoints.Clear();
+            ResetShifts();
             ClearResult();
             SetSpectrumRecording();
         }
@@ -362,17 +370,19 @@ namespace RpmSynth.Editor
             if (profile != null) rpm = profile.MinimumRpm;
         }
 
-        private void StartAnalysis()
+        private void StartAnalysis() => AnalyzeSelection(false);
+
+        private void AnalyzeSelection(bool scanOnly)
         {
             if (!(from >= 0 && to <= recording.length && to - from >= 0.8f && to - from <= 90))
                 throw new ArgumentException("Select a section of the recording between 0.8 and 90 seconds long.");
-            float low = useRpmAnchors ? startRpm : minimum;
-            float high = useRpmAnchors ? endRpm : maximum;
+            float low = AnchorsEnabled ? startRpm : minimum;
+            float high = AnchorsEnabled ? endRpm : maximum;
             if (!(low >= 150 && high >= low + 150 && high <= 30000))
                 throw new ArgumentException("Set search limits within 150–30,000 RPM and at least 150 RPM apart.");
 
-            var anchors = useRpmAnchors ? BuildRpmAnchors() : null;
-            if (guideEditsPending) StopPreview();
+            var anchors = AnchorsEnabled ? BuildRpmAnchors() : null;
+            if (guideEditsPending || scanOnly) StopPreview();
             else ClearResult();
             int rate = recording.frequency;
             GetSelectionFrames(out int start, out int frames);
@@ -382,10 +392,26 @@ namespace RpmSynth.Editor
             int order = PairInSelection ? harmonicPair.Value.LowerOrder : trackingHarmonic;
             int referenceOrder = PairInSelection ? harmonicPair.Value.UpperOrder : 0;
             var guides = BuildVisualGuides(revolutions);
+            bool multi = multipleSweeps;
+            float padding = shiftPadding;
+            float[] shifts = multi && !scanOnly && shiftsReady ? SelectedShifts() : null;
+            detectOnly = scanOnly;
+            var scan = pendingScan = multi && shifts == null ? new ShiftScan() : null;
             cancellation = new CancellationTokenSource();
             CancellationToken token = cancellation.Token;
-            analysis = Task.Run(() => SweepAnalyzer.Analyze(channels == 1 ? samples : Downmix(samples, frames, channels),
-                rate, count, revolutions, low, high, token, order, anchors, guides, referenceOrder), token);
+            analysis = Task.Run(() =>
+            {
+                var mono = channels == 1 ? samples : Downmix(samples, frames, channels);
+                if (!multi)
+                    return SweepAnalyzer.Analyze(mono, rate, count, revolutions, low, high, token,
+                        order, anchors, guides, referenceOrder);
+                if (scan != null)
+                    shifts = scan.Times = MultiSweepDetector.Detect(mono, rate, revolutions,
+                        order > 0 ? order : count, low, high, token);
+                if (scanOnly) return null;
+                return MultiSweepAnalyzer.Analyze(mono, rate, count, revolutions, low, high, token,
+                    order, shifts, referenceOrder, guides, padding);
+            }, token);
             EditorApplication.update += FinishAnalysis;
         }
 
@@ -438,10 +464,15 @@ namespace RpmSynth.Editor
             analysis = null;
             cancellation.Dispose();
             cancellation = null;
+            var scan = pendingScan;
+            pendingScan = null;
             if (completed.IsCanceled) { Repaint(); return; }
+            // Keep detected boundaries editable even if extraction of one sweep failed.
+            if (scan?.Times != null) SetDetectedShifts(scan.Times);
             Run(() =>
             {
                 var output = completed.GetAwaiter().GetResult();
+                if (output == null) return;
                 displayedOrders = DisplayedHarmonics(output);
                 guideEditsPending = false;
                 if (savedProfile != null)
