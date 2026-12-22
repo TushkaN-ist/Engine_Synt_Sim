@@ -41,9 +41,6 @@ namespace RpmSynth.Editor
         private float dragOrigin, dragFrom, dragTo, rangeGrabOffset;
         private Vector2 draggedGuide;
         private bool selectionPreview;
-#if !UNITY_EDITOR_WIN
-        private double selectionEndTime;
-#endif
         private int[] displayedOrders = Array.Empty<int>();
 
         private int Revolutions => stroke == 0 ? 2 : 1;
@@ -150,34 +147,9 @@ namespace RpmSynth.Editor
             GetSelectionFrames(out int start, out int frames);
             var samples = ReadRecording(start, frames);
             StopPreview();
-#if UNITY_EDITOR_WIN
-            liveAudio = new WindowsLiveAudio(samples, recording.frequency, recording.channels);
-#else
             var clip = AudioClip.Create("Source range", frames, recording.channels, recording.frequency, false);
-            if (!clip.SetData(samples, 0))
-            {
-                DestroyImmediate(clip);
-                throw new InvalidOperationException("Could not create the range preview.");
-            }
-            PlayPreview(clip, false);
-            selectionEndTime = EditorApplication.timeSinceStartup + clip.length;
-#endif
+            PlayPreview(clip, samples);
             selectionPreview = true;
-            EditorApplication.update += CheckRangePreview;
-            EditorApplication.playModeStateChanged += OnPlayModeChanged;
-        }
-
-        private void CheckRangePreview()
-        {
-#if UNITY_EDITOR_WIN
-            var message = liveAudio?.Error;
-            if (message == null && liveAudio != null && !liveAudio.IsComplete) return;
-            if (message != null) error = message;
-#else
-            if (EditorApplication.timeSinceStartup < selectionEndTime) return;
-#endif
-            StopPreview();
-            Repaint();
         }
 
         private void GetSelectionFrames(out int start, out int frames)

@@ -2,11 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace RpmSynth.Editor
 {
@@ -32,9 +33,9 @@ namespace RpmSynth.Editor
         private bool analysisSettingsOpen, rpmMappingOpen, soundTuningOpen, advancedSoundOpen, wavExportOpen;
         private bool advancedAnalysisOpen;
         private bool livePreview;
-#if UNITY_EDITOR_WIN
-        private WindowsLiveAudio liveAudio;
-#endif
+        private Scene previewScene;
+        private AudioSource previewSource;
+        private EnginePreviewFilter previewFilter;
         private int loopCount = 16;
         private string error;
         private Vector2 scroll;
@@ -42,8 +43,6 @@ namespace RpmSynth.Editor
         private Task<SweepAnalyzer.Result> analysis;
         private SweepAnalyzer.Result result;
         private string directory = "Assets";
-        private const BindingFlags AudioApi = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-        private static readonly Type AudioUtil = typeof(AudioImporter).Assembly.GetType("UnityEditor.AudioUtil");
 
         [MenuItem("Tools/Engine Sound Designer")]
         private static void Open() => GetWindow<EngineSoundWindow>("Engine Sound Designer");
@@ -269,7 +268,7 @@ namespace RpmSynth.Editor
                 }
                 else if (GUILayout.Button("Start Live Preview")) Run(StartLivePreview);
                 if (GUILayout.Button(remapped ? "Sweep Remapped Range" : "Sweep from 500 RPM")) Run(PlaySweepPreview);
-                if (!livePreview && preview != null && GUILayout.Button("Stop Sweep")) Run(StopPreview);
+                if (!livePreview && !selectionPreview && preview != null && GUILayout.Button("Stop Sweep")) Run(StopPreview);
             }
             string tuningLabel = backgroundTrimDb > 0 ? $"Sound Tuning ({backgroundTrimDb:0.#} dB trim)" : "Sound Tuning";
             soundTuningOpen = EditorGUILayout.Foldout(soundTuningOpen, tuningLabel, true);
@@ -330,8 +329,9 @@ namespace RpmSynth.Editor
                 string assets = Path.GetFullPath(Application.dataPath);
                 path = Path.GetFullPath(path);
                 string projectPath;
-                if (path.StartsWith(assets + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    projectPath = "Assets/" + path.Substring(assets.Length + 1).Replace('\\', '/');
+                string relative = Path.GetRelativePath(assets, path).Replace('\\', '/');
+                if (!Path.IsPathRooted(relative) && !relative.StartsWith("../", StringComparison.Ordinal))
+                    projectPath = "Assets/" + relative;
                 else
                 {
                     projectPath = AssetDatabase.GenerateUniqueAssetPath("Assets/" + Path.GetFileName(path));
@@ -493,19 +493,19 @@ namespace RpmSynth.Editor
         private void StartLivePreview()
         {
             StopPreview();
-#if UNITY_EDITOR_WIN
-            liveSampleRate = WindowsLiveAudio.SampleRate;
-            Volatile.Write(ref liveSynth, CreatePreviewSynth(liveSampleRate, rpm, interactive: true));
-            liveAudio = new WindowsLiveAudio(RenderLive);
-            EditorApplication.update += CheckLiveAudio;
-#else
             liveSampleRate = AudioSettings.outputSampleRate;
+            AudioSettings.GetDSPBufferSize(out int blockSize, out _);
+            if (liveSampleRate <= 0 || blockSize <= 0)
+                throw new InvalidOperationException("Enable audio output in Unity to use live preview.");
+            var clip = AudioClip.Create("Engine live preview", blockSize, 1, liveSampleRate, false);
+            PlayPreview(clip, live: true);
+        }
+
+        private void PrepareLiveFilter()
+        {
             Volatile.Write(ref liveSynth, CreatePreviewSynth(liveSampleRate, rpm, interactive: true));
-            var clip = AudioClip.Create("Engine live preview", liveSampleRate * 2, 1, liveSampleRate, true, RenderLive);
-            PlayPreview(clip, true);
-#endif
-            livePreview = true;
-            EditorApplication.playModeStateChanged += OnPlayModeChanged;
+            previewFilter = previewSource.gameObject.AddComponent<EnginePreviewFilter>();
+            previewFilter.Initialize(preview.samples, RenderLive);
         }
 
         private void RenderLive(float[] buffer)
@@ -516,17 +516,6 @@ namespace RpmSynth.Editor
                 Volatile.Read(ref texture), Volatile.Read(ref mechanicalDetail), Volatile.Read(ref resonantAttacks),
                 Volatile.Read(ref backgroundTrimDb));
         }
-
-#if UNITY_EDITOR_WIN
-        private void CheckLiveAudio()
-        {
-            string message = liveAudio?.Error;
-            if (message == null) return;
-            StopPreview();
-            error = message;
-            Repaint();
-        }
-#endif
 
         private void PlaySweepPreview()
         {
@@ -548,8 +537,7 @@ namespace RpmSynth.Editor
                 Array.Copy(buffer, 0, samples, i * block, block);
             }
             var clip = AudioClip.Create("Engine sweep preview", samples.Length, 1, rate, false);
-            clip.SetData(samples, 0);
-            PlayPreview(clip, false);
+            PlayPreview(clip, samples);
         }
 
         private static float PreviewMaximum(float recordedHigh) =>
@@ -565,16 +553,28 @@ namespace RpmSynth.Editor
             high = keys == null ? savedProfile.MaximumRpm : keys[keys.Length - 1];
         }
 
-        private void PlayPreview(AudioClip clip, bool loop)
+        private void PlayPreview(AudioClip clip, float[] samples = null, bool live = false)
         {
             preview = clip;
             try
             {
-                var play = AudioUtil?.GetMethod("PlayPreviewClip", AudioApi,
-                    null, new[] { typeof(AudioClip), typeof(int), typeof(bool) }, null);
-                if (play == null)
-                    throw new InvalidOperationException("Audio preview is unavailable in this Unity version. Export a WAV file to listen to the result.");
-                play.Invoke(null, new object[] { preview, 0, loop });
+                if (clip == null || (!live && !clip.SetData(samples, 0)))
+                    throw new InvalidOperationException("Could not create the audio preview.");
+                clip.hideFlags = HideFlags.HideAndDontSave;
+                previewScene = EditorSceneManager.NewPreviewScene();
+                var host = EditorUtility.CreateGameObjectWithHideFlags("Engine sound preview",
+                    HideFlags.HideAndDontSave, typeof(AudioSource));
+                previewSource = host.GetComponent<AudioSource>();
+                SceneManager.MoveGameObjectToScene(host, previewScene);
+                previewSource.playOnAwake = false;
+                previewSource.ignoreListenerPause = true;
+                previewSource.clip = preview;
+                previewSource.loop = live;
+                if (live) PrepareLiveFilter();
+                previewSource.Play();
+                livePreview = live;
+                EditorApplication.update += CheckPreview;
+                EditorApplication.playModeStateChanged += OnPlayModeChanged;
             }
             catch
             {
@@ -583,21 +583,37 @@ namespace RpmSynth.Editor
             }
         }
 
+        private void CheckPreview()
+        {
+            var failure = previewFilter?.Failure;
+            if (failure == null && previewSource != null && previewSource.isPlaying)
+            {
+                if (livePreview && AudioSettings.outputSampleRate != liveSampleRate)
+                    Run(StartLivePreview);
+                return;
+            }
+            if (failure != null) error = failure.GetBaseException().Message;
+            StopPreview();
+            Repaint();
+        }
+
         private void StopPreview()
         {
-            EditorApplication.update -= CheckRangePreview;
+            EditorApplication.update -= CheckPreview;
             selectionPreview = false;
-            Volatile.Write(ref liveSynth, null);
-#if UNITY_EDITOR_WIN
-            EditorApplication.update -= CheckLiveAudio;
-            liveAudio?.Dispose();
-            liveAudio = null;
-#endif
             EditorApplication.playModeStateChanged -= OnPlayModeChanged;
             livePreview = false;
-            if (preview == null) return;
-            AudioUtil?.GetMethod("StopAllPreviewClips", AudioApi)?.Invoke(null, null);
-            DestroyImmediate(preview);
+            Volatile.Write(ref liveSynth, null);
+            if (previewSource != null)
+            {
+                previewSource.Stop();
+                DestroyImmediate(previewSource.gameObject);
+            }
+            previewSource = null;
+            previewFilter = null;
+            if (previewScene.IsValid()) EditorSceneManager.ClosePreviewScene(previewScene);
+            previewScene = default;
+            if (preview != null) DestroyImmediate(preview);
             preview = null;
         }
 
